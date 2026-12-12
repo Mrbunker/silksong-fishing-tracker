@@ -166,7 +166,25 @@
   }
   .dropzone-title { font-weight: 600; font-size: 14px; }
   .dropzone-desc { font-size: 12px; color: var(--text-dim); }
+  .refresh-status { font-size: 11px; color: var(--cyan); margin-top: 3px; min-height: 16px; }
   .dropzone-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn-refresh { border-color: rgba(77, 208, 225, 0.45); color: var(--cyan); background: rgba(77, 208, 225, 0.08); }
+  .btn-refresh:hover { border-color: var(--cyan); background: rgba(77, 208, 225, 0.18); color: #fff; }
+  .auto-refresh-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--text-dim);
+    background: var(--bg-card-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 5px 10px;
+    cursor: pointer;
+    user-select: none;
+  }
+  .auto-refresh-label:hover { border-color: var(--border-bright); color: var(--text); }
+  .auto-refresh-label input { accent-color: var(--cyan); cursor: pointer; margin: 0; }
 
   /* Save Stats & Milestones */
   .save-summary {
@@ -745,10 +763,16 @@
         <div>
           <div class="dropzone-title" id="saveFileTitle">点击或将存档文件（如 user1.dat / .bak1 / .json）拖放到此处</div>
           <div class="dropzone-desc" id="saveFileDesc">支持直接解析《丝之歌》加密 .dat 存档，实时对比 60 种鱼类收集状态</div>
+          <div class="refresh-status" id="refreshStatus" style="display:none"></div>
         </div>
       </div>
       <div class="dropzone-actions">
         <input type="file" id="fileInput" accept=".dat,.bak1,.bak2,.bak3,.json,*/*" style="display:none" />
+        <label class="auto-refresh-label" id="autoRefreshWrap" style="display:none" title="每 5 秒自动检测存档文件修改时间变化并刷新">
+          <input type="checkbox" id="autoRefreshChk" />
+          <span>自动刷新 (5s)</span>
+        </label>
+        <button class="btn btn-refresh" id="refreshSaveBtn" type="button" style="display:none">🔄 刷新存档</button>
         <button class="btn btn-primary" id="pickFileBtn" type="button">选择存档文件</button>
         <button class="btn" id="clearSaveBtn" type="button" style="display:none">清除存档</button>
       </div>
@@ -1074,6 +1098,9 @@ function renderSaveSummary() {
   const summaryEl = document.getElementById("saveSummary");
   const msEl = document.getElementById("milestoneWrap");
   const clearBtn = document.getElementById("clearSaveBtn");
+  const refreshBtn = document.getElementById("refreshSaveBtn");
+  const autoWrap = document.getElementById("autoRefreshWrap");
+  const statusEl = document.getElementById("refreshStatus");
   const titleEl = document.getElementById("saveFileTitle");
   const descEl = document.getElementById("saveFileDesc");
 
@@ -1081,6 +1108,10 @@ function renderSaveSummary() {
     summaryEl.style.display = "none";
     msEl.style.display = "none";
     clearBtn.style.display = "none";
+    refreshBtn.style.display = "none";
+    autoWrap.style.display = "none";
+    statusEl.style.display = "none";
+    statusEl.textContent = "";
     titleEl.textContent = "点击或将存档文件（如 user1.dat / .bak1 / .json）拖放到此处";
     descEl.textContent = "支持直接解析《丝之歌》加密 .dat 存档，实时对比 60 种鱼类收集状态";
     return;
@@ -1089,6 +1120,8 @@ function renderSaveSummary() {
   summaryEl.style.display = "grid";
   msEl.style.display = "block";
   clearBtn.style.display = "inline-flex";
+  refreshBtn.style.display = "inline-flex";
+  autoWrap.style.display = activeFileHandle ? "inline-flex" : "none";
   titleEl.textContent = `已加载存档：${saveState.fileName}`;
 
   const pd = saveState.pd;
@@ -1562,17 +1595,127 @@ document.getElementById("copyPathBtn").addEventListener("click", async () => {
   }
 });
 
-// Save file loading
+// Save file loading & refresh (File System Access API + fallback)
+let activeFileHandle = null;
+let activeFile = null;
+let lastFileModified = null;
+let autoRefreshTimer = null;
+
+function formatTimeNow() {
+  const d = new Date();
+  return d.toTimeString().slice(0, 8);
+}
+
+function setRefreshStatus(msg, isWarn = false) {
+  const el = document.getElementById("refreshStatus");
+  if (!el) return;
+  if (!msg) {
+    el.style.display = "none";
+    el.textContent = "";
+    return;
+  }
+  el.style.display = "block";
+  el.style.color = isWarn ? "var(--amber)" : "var(--cyan)";
+  el.textContent = msg;
+}
+
+async function loadFromFile(file, handle = null, mode = "load") {
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  const parsed = SaveDecoder.parseSaveBuffer(buf);
+  const prevModified = lastFileModified;
+  activeFileHandle = handle || activeFileHandle;
+  if (mode === "load") {
+    activeFileHandle = handle || null;
+  }
+  activeFile = file;
+  lastFileModified = file.lastModified || Date.now();
+  applySaveData(parsed, file.name);
+
+  if (mode === "refresh") {
+    const changed = prevModified !== null && file.lastModified !== prevModified;
+    setRefreshStatus(`已刷新（${formatTimeNow()}）· ${changed ? "检测到存档已更新！" : "已重新读取（文件暂无新变化）"}`);
+  } else if (activeFileHandle) {
+    setRefreshStatus(`已绑定文件句柄（${formatTimeNow()}）· 坐长椅存盘后可直接点「刷新存档」或开启自动刷新`);
+  } else {
+    setRefreshStatus(`已读取本地文件（${formatTimeNow()}）· 提示：使用 Chrome/Edge 打开线上版并点击「选择存档文件」可免重选一键刷新`, true);
+  }
+}
+
 async function handleFile(file) {
   if (!file) return;
   try {
-    const buf = await file.arrayBuffer();
-    const parsed = SaveDecoder.parseSaveBuffer(buf);
-    applySaveData(parsed, file.name);
+    await loadFromFile(file, null, "load");
   } catch (err) {
     alert("存档解析失败：" + (err && err.message ? err.message : err));
     console.error(err);
   }
+}
+
+async function pickSaveFile() {
+  if (window.isSecureContext && typeof window.showOpenFilePicker === "function") {
+    try {
+      const [handle] = await window.showOpenFilePicker({ multiple: false });
+      if (!handle) return;
+      const file = await handle.getFile();
+      await loadFromFile(file, handle, "load");
+      return;
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      console.warn("showOpenFilePicker fallback:", err);
+    }
+  }
+  fileInput.click();
+}
+
+async function refreshSave(silent = false) {
+  if (!saveState) return;
+  if (activeFileHandle) {
+    try {
+      if (typeof activeFileHandle.queryPermission === "function") {
+        let perm = await activeFileHandle.queryPermission({ mode: "read" });
+        if (perm !== "granted" && !silent && typeof activeFileHandle.requestPermission === "function") {
+          perm = await activeFileHandle.requestPermission({ mode: "read" });
+        }
+        if (perm !== "granted") {
+          if (!silent) setRefreshStatus("未获得文件读取权限，请重新选择一次存档", true);
+          return;
+        }
+      }
+      const file = await activeFileHandle.getFile();
+      if (silent && lastFileModified !== null && file.lastModified === lastFileModified) {
+        return;
+      }
+      await loadFromFile(file, activeFileHandle, "refresh");
+      return;
+    } catch (err) {
+      if (!silent) {
+        setRefreshStatus("读取存档失败：" + (err && err.message ? err.message : err) + "，请尝试重新选择文件", true);
+      }
+      console.error(err);
+      return;
+    }
+  }
+
+  if (activeFile) {
+    try {
+      await loadFromFile(activeFile, null, "refresh");
+    } catch (err) {
+      if (!silent) {
+        setRefreshStatus("当前浏览器限制直接重读旧文件快照，请重新选择一次存档（Chrome/Edge 线上版支持一键免重选刷新）", true);
+        fileInput.click();
+      }
+    }
+  }
+}
+
+function stopAutoRefresh() {
+  if (autoRefreshTimer) {
+    clearInterval(autoRefreshTimer);
+    autoRefreshTimer = null;
+  }
+  const chk = document.getElementById("autoRefreshChk");
+  if (chk) chk.checked = false;
 }
 
 const dropzone = document.getElementById("dropzone");
@@ -1580,9 +1723,26 @@ const fileInput = document.getElementById("fileInput");
 
 document.getElementById("pickFileBtn").addEventListener("click", e => {
   e.stopPropagation();
-  fileInput.click();
+  pickSaveFile();
 });
-dropzone.addEventListener("click", () => fileInput.click());
+document.getElementById("refreshSaveBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  refreshSave(false);
+});
+document.getElementById("autoRefreshWrap").addEventListener("click", e => e.stopPropagation());
+document.getElementById("autoRefreshChk").addEventListener("change", e => {
+  if (e.target.checked) {
+    if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+    refreshSave(true);
+    autoRefreshTimer = setInterval(() => refreshSave(true), 5000);
+    setRefreshStatus(`已开启自动刷新（每 5 秒检测文件变化）`);
+  } else {
+    stopAutoRefresh();
+    if (saveState) setRefreshStatus(`已暂停自动刷新，可随时点击「刷新存档」手动更新`);
+  }
+});
+
+dropzone.addEventListener("click", () => pickSaveFile());
 fileInput.addEventListener("change", e => {
   if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
 });
@@ -1591,14 +1751,37 @@ dropzone.addEventListener("dragover", e => {
   dropzone.classList.add("dragover");
 });
 dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-dropzone.addEventListener("drop", e => {
+dropzone.addEventListener("drop", async e => {
   e.preventDefault();
   dropzone.classList.remove("dragover");
-  if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+  const item = e.dataTransfer.items && e.dataTransfer.items[0];
+  const handlePromise = (item && typeof item.getAsFileSystemHandle === "function")
+    ? item.getAsFileSystemHandle().catch(() => null)
+    : null;
+  const fallbackFile = e.dataTransfer.files && e.dataTransfer.files[0];
+
+  try {
+    if (handlePromise) {
+      const handle = await handlePromise;
+      if (handle && handle.kind === "file") {
+        const file = await handle.getFile();
+        await loadFromFile(file, handle, "load");
+        return;
+      }
+    }
+    if (fallbackFile) await handleFile(fallbackFile);
+  } catch (err) {
+    alert("存档解析失败：" + (err && err.message ? err.message : err));
+    console.error(err);
+  }
 });
 
 document.getElementById("clearSaveBtn").addEventListener("click", e => {
   e.stopPropagation();
+  stopAutoRefresh();
+  activeFileHandle = null;
+  activeFile = null;
+  lastFileModified = null;
   saveState = null;
   fileInput.value = "";
   renderSaveSummary();
